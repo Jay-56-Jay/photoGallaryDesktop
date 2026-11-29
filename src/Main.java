@@ -1,426 +1,158 @@
-import javax.swing.*;
+import javax.imageio.ImageIO;
 import java.awt.*;
 import java.awt.image.BufferedImage;
-import javax.imageio.ImageIO;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
+import java.nio.file.*;
+import java.util.*;
 import java.util.List;
-import java.util.Locale;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import java.util.concurrent.*;
 
 public class Main {
-
-    private static final Logger LOGGER =
-            Logger.getLogger(Main.class.getName());
-
-    private static final Path IMAGE_DIRECTORY =
-            Path.of("images").toAbsolutePath().normalize();
-
-    private static final int SLIDESHOW_INTERVAL = 30_000;
-
     private static final int IMAGE_WIDTH = 360;
     private static final int IMAGE_HEIGHT = 260;
-
     private static final int FRAME_PADDING = 12;
     private static final int BOTTOM_PADDING = 34;
+    private static final long SLIDESHOW_INTERVAL_MS = 30_000;
 
-    private static final int MARGIN_RIGHT = 40;
-    private static final int MARGIN_BOTTOM = 40;
-
-    public static void main(String[] args) {
-
-        SwingUtilities.invokeLater(() -> {
-            PhotoCarousel carousel = new PhotoCarousel();
-            carousel.show();
-        });
-    }
-
-    static class PhotoCarousel {
-
-        private final JFrame window;
-        private final PhotoPanel photoPanel;
-        private final List<File> images;
-
-        private int currentIndex = 0;
-        private BufferedImage currentImage;
-
-        PhotoCarousel() {
-
-            images = loadImages();
-
-            window = new JFrame("DesktopCarousel");
-
-            window.setUndecorated(true);
-
-            window.setDefaultCloseOperation(
-                    JFrame.EXIT_ON_CLOSE
-            );
-
-            window.setResizable(false);
-
-            photoPanel = new PhotoPanel();
-
-            window.setContentPane(photoPanel);
-
-            window.pack();
-
-            positionWindow();
-
-            loadCurrentImage();
-
-            // Start the automatic slideshow.
-            Timer slideshowTimer = new Timer(
-                    SLIDESHOW_INTERVAL,
-                    event -> nextImage()
-            );
-
-            slideshowTimer.start();
-        }
-
-        private List<File> loadImages() {
-
-            LOGGER.info(
-                    "Looking for photographs in: "
-                            + IMAGE_DIRECTORY
-            );
-
-            try {
-
-                Files.createDirectories(IMAGE_DIRECTORY);
-
-            } catch (IOException exception) {
-
-                LOGGER.log(
-                        Level.SEVERE,
-                        "Could not create image directory",
-                        exception
-                );
-
-                return new ArrayList<>();
-            }
-
-            File[] files = IMAGE_DIRECTORY.toFile().listFiles(file -> {
-
-                if (!file.isFile()) {
-                    return false;
-                }
-
-                String name = file.getName().toLowerCase(Locale.ROOT);
-
-                return name.endsWith(".jpg")
-                        || name.endsWith(".jpeg")
-                        || name.endsWith(".png")
-                        || name.endsWith(".gif")
-                        || name.endsWith(".bmp")
-                        || name.endsWith(".wbmp");
+    private final Path imageDirectory;
+    private final Path outputFile;
+    private final List<File> images;
+    private int currentIndex = 0;
+    private final ScheduledExecutorService scheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "photo-carousel-renderer");
+                thread.setDaemon(false);
+                return thread;
             });
 
-            if (files == null) {
+    private Main(Path imageDirectory, Path outputFile) throws IOException {
+        this.imageDirectory = imageDirectory;
+        this.outputFile = outputFile;
+        Files.createDirectories(imageDirectory);
+        Files.createDirectories(outputFile.toAbsolutePath().getParent());
+        this.images = loadImages();
+    }
 
-                LOGGER.warning(
-                        "Could not read the image directory."
-                );
+    public static void main(String[] args) throws Exception {
+        Path imageDir = args.length > 0
+                ? Path.of(args[0]).toAbsolutePath().normalize()
+                : Path.of("images").toAbsolutePath().normalize();
+        Path output = args.length > 1
+                ? Path.of(args[1]).toAbsolutePath().normalize()
+                : Path.of("runtime", "carousel.png").toAbsolutePath().normalize();
 
-                return new ArrayList<>();
-            }
+        Main carousel = new Main(imageDir, output);
+        Runtime.getRuntime().addShutdownHook(new Thread(carousel::stop));
+        carousel.renderCurrent();
+        carousel.scheduler.scheduleAtFixedRate(
+                carousel::nextImage,
+                SLIDESHOW_INTERVAL_MS,
+                SLIDESHOW_INTERVAL_MS,
+                TimeUnit.MILLISECONDS
+        );
+        System.out.println("Java carousel renderer running.");
+        System.out.println("Images: " + imageDir);
+        System.out.println("Rendered image: " + output);
+    }
 
-            // Sort photographs alphabetically.
-            Arrays.sort(
-                    files,
-                    Comparator.comparing(File::getName)
-            );
-
-            List<File> validImages = new ArrayList<>();
-
-            // Check that each photograph can actually be opened.
-            for (File file : files) {
-
-                try {
-
-                    BufferedImage image = ImageIO.read(file);
-
-                    if (image != null) {
-
-                        validImages.add(file);
-
-                        LOGGER.info(
-                                "Found photograph: " + file.getName()
-                        );
-
-                    } else {
-
-                        LOGGER.warning(
-                                "Unsupported image: " + file.getName()
-                        );
-                    }
-
-                } catch (IOException exception) {
-
-                    LOGGER.log(
-                            Level.WARNING,
-                            "Could not read image: " + file.getName(),
-                            exception
-                    );
-                }
-            }
-
-            LOGGER.info(
-                    "Total photographs found: "
-                            + validImages.size()
-            );
-
-            return validImages;
+    private List<File> loadImages() throws IOException {
+        String[] extensions = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".wbmp"};
+        try (var files = Files.list(imageDirectory)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(path -> {
+                        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return Arrays.stream(extensions).anyMatch(name::endsWith);
+                    })
+                    .sorted(Comparator.comparing(path ->
+                            path.getFileName().toString().toLowerCase(Locale.ROOT)))
+                    .map(Path::toFile)
+                    .filter(file -> {
+                        try {
+                            return ImageIO.read(file) != null;
+                        } catch (IOException exception) {
+                            System.err.println("Skipping unreadable image " + file + ": " + exception.getMessage());
+                            return false;
+                        }
+                    })
+                    .toList();
         }
+    }
 
-        private void positionWindow() {
-
-            GraphicsConfiguration configuration =
-                    window.getGraphicsConfiguration();
-
-            Rectangle bounds = configuration.getBounds();
-
-            int x = bounds.x
-                    + bounds.width
-                    - window.getWidth()
-                    - MARGIN_RIGHT;
-
-            int y = bounds.y
-                    + bounds.height
-                    - window.getHeight()
-                    - MARGIN_BOTTOM;
-
-            window.setLocation(x, y);
+    private synchronized void nextImage() {
+        if (!images.isEmpty()) {
+            currentIndex = (currentIndex + 1) % images.size();
         }
+        renderCurrent();
+    }
 
-        private void loadCurrentImage() {
+    private synchronized void renderCurrent() {
+        int width = IMAGE_WIDTH + FRAME_PADDING * 2;
+        int height = IMAGE_HEIGHT + FRAME_PADDING + BOTTOM_PADDING;
+        BufferedImage canvas = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = canvas.createGraphics();
 
-            if (images.isEmpty()) {
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
 
-                currentImage = null;
-                photoPanel.repaint();
+        // Keep the existing plain white Polaroid frame and light image backing.
+        g.setColor(Color.WHITE);
+        g.fillRect(0, 0, width, height);
 
-                return;
-            }
+        int x = FRAME_PADDING;
+        int y = FRAME_PADDING;
+        g.setColor(new Color(235, 235, 235));
+        g.fillRect(x, y, IMAGE_WIDTH, IMAGE_HEIGHT);
 
-            File imageFile = images.get(currentIndex);
-
+        BufferedImage image = null;
+        if (!images.isEmpty()) {
             try {
-
-                currentImage = ImageIO.read(imageFile);
-
-                LOGGER.info(
-                        "Displaying photograph: "
-                                + imageFile.getName()
-                );
-
+                image = ImageIO.read(images.get(currentIndex));
             } catch (IOException exception) {
-
-                currentImage = null;
-
-                LOGGER.log(
-                        Level.WARNING,
-                        "Could not display image: "
-                                + imageFile.getName(),
-                        exception
-                );
+                System.err.println("Could not read current image: " + exception.getMessage());
             }
-
-            photoPanel.repaint();
         }
 
-        private void nextImage() {
-
-            if (images.isEmpty()) {
-                return;
-            }
-
-            currentIndex++;
-
-            // Return to the first photograph.
-            // when the final photograph is reached.
-            if (currentIndex >= images.size()) {
-                currentIndex = 0;
-            }
-
-            loadCurrentImage();
-        }
-
-        void show() {
-
-            window.setVisible(true);
-
-            LOGGER.info(
-                    "DesktopCarousel started."
+        if (image != null) {
+            double scale = Math.min(
+                    (double) IMAGE_WIDTH / image.getWidth(),
+                    (double) IMAGE_HEIGHT / image.getHeight()
             );
+            int scaledWidth = (int) (image.getWidth() * scale);
+            int scaledHeight = (int) (image.getHeight() * scale);
+            int drawX = x + (IMAGE_WIDTH - scaledWidth) / 2;
+            int drawY = y + (IMAGE_HEIGHT - scaledHeight) / 2;
+            g.drawImage(image, drawX, drawY, scaledWidth, scaledHeight, null);
+        } else {
+            g.setColor(Color.DARK_GRAY);
+            String message = "No photographs found";
+            FontMetrics metrics = g.getFontMetrics();
+            g.drawString(message, (width - metrics.stringWidth(message)) / 2,
+                    y + IMAGE_HEIGHT / 2);
         }
 
-        class PhotoPanel extends JPanel {
+        g.dispose();
 
-            PhotoPanel() {
-
-                setPreferredSize(new Dimension(
-                        IMAGE_WIDTH + FRAME_PADDING * 2,
-                        IMAGE_HEIGHT + FRAME_PADDING
-                                + BOTTOM_PADDING
-                ));
-
-                setBackground(Color.WHITE);
-
-                setOpaque(true);
+        Path temporary = outputFile.resolveSibling(outputFile.getFileName() + ".tmp");
+        try {
+            ImageIO.write(canvas, "png", temporary.toFile());
+            try {
+                Files.move(temporary, outputFile,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException exception) {
+                Files.move(temporary, outputFile, StandardCopyOption.REPLACE_EXISTING);
             }
-
-            @Override
-            protected void paintComponent(Graphics graphics) {
-
-                super.paintComponent(graphics);
-
-                Graphics2D g2 = (Graphics2D) graphics.create();
-
-                // Improve image rendering quality.
-                g2.setRenderingHint(
-                        RenderingHints.KEY_ANTIALIASING,
-                        RenderingHints.VALUE_ANTIALIAS_ON
-                );
-
-                g2.setRenderingHint(
-                        RenderingHints.KEY_INTERPOLATION,
-                        RenderingHints.VALUE_INTERPOLATION_BICUBIC
-                );
-
-                g2.setRenderingHint(
-                        RenderingHints.KEY_RENDERING,
-                        RenderingHints.VALUE_RENDER_QUALITY
-                );
-
-                int imageX = FRAME_PADDING;
-                int imageY = FRAME_PADDING;
-
-                int imageW = IMAGE_WIDTH;
-                int imageH = IMAGE_HEIGHT;
-
-                g2.setColor(Color.WHITE);
-
-                g2.fillRect(
-                        0,
-                        0,
-                        getWidth(),
-                        getHeight()
-                );
-
-                if (currentImage != null) {
-
-                    drawImage(
-                            g2,
-                            imageX,
-                            imageY,
-                            imageW,
-                            imageH
-                    );
-
-                } else {
-
-                    drawPlaceholder(
-                            g2,
-                            imageX,
-                            imageY,
-                            imageW,
-                            imageH
-                    );
-                }
-
-                g2.dispose();
+            if (!images.isEmpty()) {
+                System.out.println("Now showing: " + images.get(currentIndex).getName());
             }
-
-            private void drawImage(
-                    Graphics2D g2,
-                    int x,
-                    int y,
-                    int width,
-                    int height
-            ) {
-
-                // Calculate scaling without cropping.
-                double scale = Math.min(
-                        (double) width / currentImage.getWidth(),
-                        (double) height / currentImage.getHeight()
-                );
-
-                int scaledWidth = (int) (
-                        currentImage.getWidth() * scale
-                );
-
-                int scaledHeight = (int) (
-                        currentImage.getHeight() * scale
-                );
-
-                // Centre the photograph.
-                int drawX = x + (width - scaledWidth) / 2;
-
-                int drawY = y + (height - scaledHeight) / 2;
-
-                // Background behind the photograph.
-                g2.setColor(new Color(235, 235, 235));
-
-                g2.fillRect(
-                        x,
-                        y,
-                        width,
-                        height
-                );
-
-                // Draw the photograph.
-                g2.drawImage(
-                        currentImage,
-                        drawX,
-                        drawY,
-                        scaledWidth,
-                        scaledHeight,
-                        null
-                );
-            }
-
-            private void drawPlaceholder(
-                    Graphics2D g2,
-                    int x,
-                    int y,
-                    int width,
-                    int height
-            ) {
-
-                g2.setColor(new Color(235, 235, 235));
-
-                g2.fillRect(
-                        x,
-                        y,
-                        width,
-                        height
-                );
-
-                g2.setColor(Color.DARK_GRAY);
-
-                String message = "No photographs found";
-
-                FontMetrics metrics = g2.getFontMetrics();
-
-                int textX = (
-                        getWidth()
-                                - metrics.stringWidth(message)
-                ) / 2;
-
-                int textY = y + height / 2;
-
-                g2.drawString(
-                        message,
-                        textX,
-                        textY
-                );
-            }
+        } catch (IOException exception) {
+            System.err.println("Could not update carousel image: " + exception.getMessage());
         }
+    }
+
+    private void stop() {
+        scheduler.shutdownNow();
     }
 }
