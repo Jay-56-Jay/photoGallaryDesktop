@@ -1,9 +1,39 @@
-# Ignore build outputs from performing a nix-build or `nix build` command
-result
-result-*
+*.class
+*.jar
+*.war
+*.ear
 
-# Ignore automatically generated direnv output
-.direnv
+# Maven build output
+target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+release.properties
 
-# Ignore NixOS interactive test driver history
-**/.nixos-test-history
+.idea/
+*.iml
+out/
+
+# Linux
+*~
+.directory
+.Trash-*
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*.bak
+
+.env
+.env.local
