@@ -1,51 +1,95 @@
+
 import javax.imageio.ImageIO;
-import javax.imageio.ImageReader;
-import javax.imageio.stream.ImageInputStream;
-import java.awt.*;
+import java.awt.Color;
+import java.awt.FontMetrics;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.file.*;
-import java.util.*;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
-import java.util.concurrent.*;
+import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class Main {
 
+    // Photograph dimensions.
     private static final int IMAGE_WIDTH = 360;
     private static final int IMAGE_HEIGHT = 260;
+
+    // Polaroid frame dimensions.
     private static final int FRAME_PADDING = 12;
     private static final int BOTTOM_PADDING = 34;
 
+    // Change photograph every 30 seconds.
     private static final long SLIDESHOW_INTERVAL_MS = 30_000;
+
+    // Supported photograph formats.
+    private static final String[] EXTENSIONS = {
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".gif",
+            ".bmp",
+            ".wbmp"
+    };
 
     private final Path imageDirectory;
     private final Path outputFile;
 
+    /*
+     * IMPORTANT:
+     * This is deliberately a non-daemon thread.
+     * It keeps Java running after main() finishes.
+     */
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread thread = new Thread(r, "photo-carousel-renderer");
-                thread.setDaemon(true);
+                Thread thread = new Thread(
+                        r,
+                        "photo-carousel-renderer"
+                );
+
+                thread.setDaemon(false);
+
                 return thread;
             });
 
-    private List<Photo> images = new ArrayList<>();
+    private final List<Photo> images = new ArrayList<>();
+
     private int currentIndex = 0;
+    private volatile boolean running = true;
 
     private static class Photo {
-        final Path path;
-        final BufferedImage image;
 
-        Photo(Path path, BufferedImage image) {
+        private final Path path;
+        private final BufferedImage image;
+
+        private Photo(Path path, BufferedImage image) {
             this.path = path;
             this.image = image;
         }
     }
 
-    private Main(Path imageDirectory, Path outputFile) throws IOException {
+    private Main(Path imageDirectory, Path outputFile)
+            throws IOException {
 
-        this.imageDirectory = imageDirectory.toAbsolutePath().normalize();
-        this.outputFile = outputFile.toAbsolutePath().normalize();
+        this.imageDirectory = imageDirectory
+                .toAbsolutePath()
+                .normalize();
+
+        this.outputFile = outputFile
+                .toAbsolutePath()
+                .normalize();
 
         Files.createDirectories(this.imageDirectory);
 
@@ -62,13 +106,21 @@ public class Main {
 
         System.setProperty("java.awt.headless", "true");
 
+        // Determine photograph directory.
         Path imageDir;
 
         if (args.length > 0) {
+
             imageDir = Path.of(args[0]);
+
         } else if (System.getenv("CAROUSEL_IMAGE_DIR") != null) {
-            imageDir = Path.of(System.getenv("CAROUSEL_IMAGE_DIR"));
+
+            imageDir = Path.of(
+                    System.getenv("CAROUSEL_IMAGE_DIR")
+            );
+
         } else {
+
             imageDir = Path.of(
                     System.getProperty("user.home"),
                     "Desktop",
@@ -76,37 +128,68 @@ public class Main {
             );
         }
 
-        Path output = args.length > 1
-                ? Path.of(args[1])
-                : Path.of("runtime", "carousel.png");
+        // Determine rendered image location.
+        Path output;
+
+        if (args.length > 1) {
+
+            output = Path.of(args[1]);
+
+        } else if (System.getenv("CAROUSEL_RENDER_FILE") != null) {
+
+            output = Path.of(
+                    System.getenv("CAROUSEL_RENDER_FILE")
+            );
+
+        } else {
+
+            output = Path.of(
+                    System.getProperty("user.dir"),
+                    "runtime",
+                    "carousel.png"
+            );
+        }
 
         Main carousel = new Main(imageDir, output);
 
+        // Ensure the scheduler stops when Java shuts down.
         Runtime.getRuntime().addShutdownHook(
                 new Thread(carousel::stop)
         );
 
+        System.out.println();
+        System.out.println("======================================");
+        System.out.println(" Photo Carousel Renderer");
+        System.out.println("======================================");
+        System.out.println("Photograph directory: " + carousel.imageDirectory);
+        System.out.println("Output image:         " + carousel.outputFile);
+        System.out.println("Slideshow interval:   "
+                + SLIDESHOW_INTERVAL_MS / 1000 + " seconds");
+        System.out.println("Loaded photographs:   " + carousel.images.size());
+        System.out.println("======================================");
+        System.out.println();
+
+        // Render the first photograph immediately.
         carousel.renderCurrent();
 
+        // Start the slideshow.
         carousel.scheduler.scheduleAtFixedRate(
-                carousel::advanceAndRender,
+                carousel::advanceAndRenderSafely,
                 SLIDESHOW_INTERVAL_MS,
                 SLIDESHOW_INTERVAL_MS,
                 TimeUnit.MILLISECONDS
         );
 
-        System.out.println("Photo carousel renderer running.");
-        System.out.println("Reading photographs from: " + carousel.imageDirectory);
-        System.out.println("Rendered widget image: " + carousel.outputFile);
+        System.out.println("Slideshow scheduler started.");
+        System.out.println("Java renderer is running in the background.");
+        System.out.println("Press Ctrl+C to stop.");
     }
 
-    // Load each photograph ONCE and retain its decoded image.
+    /*
+     * Reload photographs from the image directory.
+     * Newly added and removed photographs are detected.
+     */
     private synchronized void reloadImages() {
-
-        String[] extensions = {
-                ".jpg", ".jpeg", ".png",
-                ".gif", ".bmp", ".wbmp"
-        };
 
         Path previousImage = images.isEmpty()
                 ? null
@@ -118,24 +201,16 @@ public class Main {
 
             List<Path> paths = files
                     .filter(Files::isRegularFile)
-                    .filter(path -> {
-                        String name = path.getFileName()
-                                .toString()
-                                .toLowerCase(Locale.ROOT);
-
-                        return Arrays.stream(extensions)
-                                .anyMatch(name::endsWith);
-                    })
+                    .filter(this::isSupportedImage)
                     .sorted(Comparator.comparing(
-                            path -> path.getFileName()
-                                    .toString()
-                                    .toLowerCase(Locale.ROOT)
+                            path -> path.toString().toLowerCase(Locale.ROOT)
                     ))
                     .toList();
 
             for (Path path : paths) {
 
                 try {
+
                     BufferedImage image = ImageIO.read(path.toFile());
 
                     if (image != null) {
@@ -149,6 +224,7 @@ public class Main {
                         );
 
                     } else {
+
                         System.err.println(
                                 "Unsupported image format: " + path
                         );
@@ -171,7 +247,8 @@ public class Main {
             );
         }
 
-        images = loaded;
+        images.clear();
+        images.addAll(loaded);
 
         if (images.isEmpty()) {
 
@@ -182,36 +259,90 @@ public class Main {
                             + imageDirectory
             );
 
-        } else {
+            return;
+        }
 
-            currentIndex = 0;
+        // Preserve the currently displayed photograph if possible.
+        currentIndex = 0;
 
-            // Keep displaying the previous photograph after rescanning.
-            if (previousImage != null) {
+        if (previousImage != null) {
 
-                for (int i = 0; i < images.size(); i++) {
+            for (int i = 0; i < images.size(); i++) {
 
-                    if (images.get(i).path.equals(previousImage)) {
-                        currentIndex = i;
-                        break;
-                    }
+                if (images.get(i).path.equals(previousImage)) {
+
+                    currentIndex = i;
+                    break;
                 }
             }
+        }
 
-            System.out.println(
-                    "Successfully loaded " + images.size()
-                            + " photograph(s)."
+        System.out.println(
+                "Successfully loaded " + images.size()
+                        + " photograph(s)."
+        );
+    }
+
+    private boolean isSupportedImage(Path path) {
+
+        String name = path.getFileName()
+                .toString()
+                .toLowerCase(Locale.ROOT);
+
+        return Arrays.stream(EXTENSIONS)
+                .anyMatch(name::endsWith);
+    }
+
+    /*
+     * Called automatically every slideshow interval.
+     */
+    private void advanceAndRenderSafely() {
+
+        if (!running) {
+            return;
+        }
+
+        try {
+
+            advanceAndRender();
+
+        } catch (Exception exception) {
+
+            // Prevent one failed render from stopping the scheduler.
+            System.err.println(
+                    "Slideshow update failed: "
+                            + exception.getMessage()
             );
+
+            exception.printStackTrace();
         }
     }
 
     private synchronized void advanceAndRender() {
 
+        if (!running) {
+            return;
+        }
+
+        // Detect added or removed photographs.
         reloadImages();
 
-        if (!images.isEmpty()) {
-            currentIndex = (currentIndex + 1) % images.size();
+        if (images.isEmpty()) {
+
+            renderCurrent();
+            return;
         }
+
+        // Move to the next photograph.
+        currentIndex = (currentIndex + 1) % images.size();
+
+        System.out.println();
+        System.out.println(
+                "Advancing to photograph "
+                        + (currentIndex + 1)
+                        + " of "
+                        + images.size()
+        );
 
         renderCurrent();
     }
@@ -272,7 +403,7 @@ public class Main {
 
                 BufferedImage image = photo.image;
 
-                // Calculate scaling without cropping.
+                // Scale without cropping.
                 double scale = Math.min(
                         (double) IMAGE_WIDTH / image.getWidth(),
                         (double) IMAGE_HEIGHT / image.getHeight()
@@ -292,8 +423,7 @@ public class Main {
 
                 int drawY = y + (IMAGE_HEIGHT - scaledHeight) / 2;
 
-                // Draw the actual decoded photograph.
-                boolean drawn = g.drawImage(
+                g.drawImage(
                         image,
                         drawX,
                         drawY,
@@ -302,18 +432,9 @@ public class Main {
                         null
                 );
 
-                if (drawn) {
-
-                    System.out.println(
-                            "Now showing: " + photo.path.getFileName()
-                    );
-
-                } else {
-
-                    System.err.println(
-                            "Failed to draw: " + photo.path
-                    );
-                }
+                System.out.println(
+                        "Now showing: " + photo.path.getFileName()
+                );
 
             } else {
 
@@ -331,35 +452,41 @@ public class Main {
             }
 
         } finally {
+
             g.dispose();
         }
 
         // Save the completed image.
+        saveImage(canvas);
+    }
+
+    private void saveImage(BufferedImage canvas) {
+
         Path temporary = outputFile.resolveSibling(
                 outputFile.getFileName() + ".tmp"
         );
 
         try {
 
-            boolean written;
-
             try (OutputStream stream = Files.newOutputStream(
                     temporary,
                     StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE
             )) {
 
-                written = ImageIO.write(
+                boolean written = ImageIO.write(
                         canvas,
                         "png",
                         stream
                 );
-            }
 
-            if (!written) {
-                throw new IOException(
-                        "No PNG image writer is available."
-                );
+                if (!written) {
+
+                    throw new IOException(
+                            "No PNG image writer is available."
+                    );
+                }
             }
 
             try {
@@ -390,10 +517,26 @@ public class Main {
                     "Could not save carousel image: "
                             + exception.getMessage()
             );
+
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException ignored) {
+                // Nothing else to do.
+            }
         }
     }
 
     private void stop() {
+
+        if (!running) {
+            return;
+        }
+
+        running = false;
+
+        System.out.println();
+        System.out.println("Stopping Photo Carousel Renderer...");
+
         scheduler.shutdownNow();
     }
 }
